@@ -830,6 +830,13 @@ struct ComponentBridgeStats {
     hit_budget: bool,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+struct BridgeEndpointFillStats {
+    filled_loops: usize,
+    appended_triangles: usize,
+}
+
 #[derive(Debug, Clone)]
 struct BridgeEdgeCandidate {
     component: usize,
@@ -1081,6 +1088,301 @@ fn mesh_boundary_edges(mesh: &Mesh) -> Vec<(usize, usize)> {
         .into_iter()
         .filter_map(|(edge, count)| (count == 1).then_some(edge))
         .collect()
+}
+
+#[cfg(test)]
+fn fill_bridge_endpoint_boundary_loops(
+    mesh: &mut Mesh,
+    stats: &ComponentBridgeStats,
+    sfm_result: &SfmResult,
+    tsdf_grid: Option<&DenseTsdfSupportGrid>,
+    step: [f32; 3],
+    max_perimeter: f32,
+    max_area: f32,
+) -> BridgeEndpointFillStats {
+    if stats.accepted_endpoint_positions.is_empty() || mesh.vertices.len() < 3 {
+        return BridgeEndpointFillStats::default();
+    }
+
+    let loops = collect_mesh_boundary_loops(mesh);
+    if loops.is_empty() {
+        return BridgeEndpointFillStats::default();
+    }
+
+    let radius_sq = bridge_endpoint_probe_radius_sq(&stats.accepted_endpoint_positions);
+    let mut filled = BridgeEndpointFillStats::default();
+    for loop_vertices in loops {
+        if loop_vertices.len() < 3 || loop_vertices.len() > 14 {
+            continue;
+        }
+        let loop_positions = loop_vertices
+            .iter()
+            .map(|&index| mesh.vertices[index].position)
+            .collect::<Vec<_>>();
+        if !loop_near_bridge_endpoint(
+            &loop_positions,
+            &stats.accepted_endpoint_positions,
+            radius_sq,
+        ) {
+            continue;
+        }
+
+        let Some(closure) = evaluate_bridge_endpoint_loop(&loop_positions, max_perimeter, max_area)
+        else {
+            continue;
+        };
+        let support = tsdf_grid
+            .map(|grid| grid.sample_surface_support(closure.centroid))
+            .unwrap_or(0.05);
+        if support < 0.018 {
+            continue;
+        }
+
+        let center_index = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex {
+            position: project_bridge_endpoint_fill_center(closure.centroid, sfm_result, tsdf_grid),
+            normal: closure.normal,
+            uv: mean_loop_uv(mesh, &loop_vertices),
+        });
+        for i in 0..loop_vertices.len() {
+            let a = loop_vertices[i] as u32;
+            let b = loop_vertices[(i + 1) % loop_vertices.len()] as u32;
+            add_bridge_endpoint_fill_triangle(mesh, a, b, center_index, closure.normal);
+            filled.appended_triangles += 1;
+        }
+        filled.filled_loops += 1;
+        if filled.appended_triangles >= 96 {
+            break;
+        }
+    }
+
+    if filled.appended_triangles > 0 {
+        mesh.weld_vertices(1e-5);
+        project_vertices_to_isosurface(mesh, sfm_result, tsdf_grid, step, 1);
+        mesh.recompute_normals();
+    }
+
+    filled
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct BridgeEndpointLoopClosure {
+    centroid: [f32; 3],
+    normal: [f32; 3],
+}
+
+#[cfg(test)]
+fn evaluate_bridge_endpoint_loop(
+    positions: &[[f32; 3]],
+    max_perimeter: f32,
+    max_area: f32,
+) -> Option<BridgeEndpointLoopClosure> {
+    if positions.len() < 3 {
+        return None;
+    }
+
+    let centroid = mean_position3(positions);
+    let normal = normalize3(polygon_normal3(positions));
+    if normal_length_sq(normal) <= 1e-8 {
+        return None;
+    }
+
+    let mut perimeter = 0.0_f32;
+    let mut area = 0.0_f32;
+    let mut max_radius = 0.0_f32;
+    let mut mean_radius = 0.0_f32;
+    for i in 0..positions.len() {
+        let current = positions[i];
+        let next = positions[(i + 1) % positions.len()];
+        perimeter += distance_sq(current, next).sqrt();
+        let radius = distance_sq(current, centroid).sqrt();
+        max_radius = max_radius.max(radius);
+        mean_radius += radius;
+        area += dot3(local_triangle_cross(centroid, current, next), normal).abs() * 0.5;
+    }
+    mean_radius /= positions.len() as f32;
+    if perimeter > max_perimeter || area > max_area || area <= 1e-8 {
+        return None;
+    }
+    if mean_radius <= 1e-6 || max_radius / mean_radius > 2.65 {
+        return None;
+    }
+
+    Some(BridgeEndpointLoopClosure { centroid, normal })
+}
+
+#[cfg(test)]
+fn collect_mesh_boundary_loops(mesh: &Mesh) -> Vec<Vec<usize>> {
+    let mut directed_edges = HashMap::<(usize, usize), usize>::new();
+    let mut undirected_counts = HashMap::<(usize, usize), usize>::new();
+    for triangle in mesh.indices.chunks_exact(3) {
+        let corners = [
+            triangle[0] as usize,
+            triangle[1] as usize,
+            triangle[2] as usize,
+        ];
+        for edge in [
+            (corners[0], corners[1]),
+            (corners[1], corners[2]),
+            (corners[2], corners[0]),
+        ] {
+            *directed_edges.entry(edge).or_insert(0) += 1;
+            *undirected_counts
+                .entry(ordered_pair(edge.0, edge.1))
+                .or_insert(0) += 1;
+        }
+    }
+
+    let mut adjacency = HashMap::<usize, Vec<usize>>::new();
+    for (&(a, b), &count) in &directed_edges {
+        if count > 0
+            && undirected_counts
+                .get(&ordered_pair(a, b))
+                .copied()
+                .unwrap_or(0)
+                == 1
+        {
+            adjacency.entry(a).or_default().push(b);
+        }
+    }
+
+    let mut visited = HashSet::<(usize, usize)>::new();
+    let mut loops = Vec::new();
+    for (&start, neighbors) in &adjacency {
+        for &next in neighbors {
+            if visited.contains(&(start, next)) {
+                continue;
+            }
+
+            let mut loop_vertices = vec![start];
+            let mut current = start;
+            let mut candidate = next;
+            let mut closed = false;
+            for _ in 0..adjacency.len().saturating_mul(4).max(8) {
+                visited.insert((current, candidate));
+                current = candidate;
+                if current == start {
+                    closed = true;
+                    break;
+                }
+                loop_vertices.push(current);
+                let Some(options) = adjacency.get(&current) else {
+                    break;
+                };
+                let Some(option) = options
+                    .iter()
+                    .copied()
+                    .find(|option| !visited.contains(&(current, *option)))
+                else {
+                    break;
+                };
+                candidate = option;
+            }
+
+            if closed && loop_vertices.len() >= 3 {
+                loops.push(loop_vertices);
+            }
+        }
+    }
+
+    loops
+}
+
+#[cfg(test)]
+fn loop_near_bridge_endpoint(
+    loop_positions: &[[f32; 3]],
+    endpoints: &[[f32; 3]],
+    radius_sq: f32,
+) -> bool {
+    loop_positions.iter().any(|position| {
+        endpoints
+            .iter()
+            .any(|endpoint| distance_sq(*position, *endpoint) <= radius_sq)
+    })
+}
+
+#[cfg(test)]
+fn project_bridge_endpoint_fill_center(
+    centroid: [f32; 3],
+    sfm_result: &SfmResult,
+    tsdf_grid: Option<&DenseTsdfSupportGrid>,
+) -> [f32; 3] {
+    if tsdf_grid.is_none() {
+        return centroid;
+    }
+    let (direction, step, weight) = dense_tsdf_projection_hint(centroid, sfm_result);
+    [
+        centroid[0] - direction[0] * step * weight.clamp(0.0, 0.45),
+        centroid[1] - direction[1] * step * weight.clamp(0.0, 0.45),
+        centroid[2] - direction[2] * step * weight.clamp(0.0, 0.45),
+    ]
+}
+
+#[cfg(test)]
+fn add_bridge_endpoint_fill_triangle(
+    mesh: &mut Mesh,
+    a: u32,
+    b: u32,
+    center: u32,
+    normal: [f32; 3],
+) {
+    let pa = mesh.vertices[a as usize].position;
+    let pb = mesh.vertices[b as usize].position;
+    let pc = mesh.vertices[center as usize].position;
+    let triangle_normal = local_triangle_normal(pa, pb, pc);
+    if dot3(triangle_normal, normal) >= 0.0 {
+        mesh.indices.extend_from_slice(&[a, b, center]);
+    } else {
+        mesh.indices.extend_from_slice(&[b, a, center]);
+    }
+}
+
+#[cfg(test)]
+fn mean_loop_uv(mesh: &Mesh, loop_vertices: &[usize]) -> [f32; 2] {
+    let mut uv = [0.0_f32; 2];
+    for &index in loop_vertices {
+        uv[0] += mesh.vertices[index].uv[0];
+        uv[1] += mesh.vertices[index].uv[1];
+    }
+    let inv = 1.0 / loop_vertices.len().max(1) as f32;
+    [uv[0] * inv, uv[1] * inv]
+}
+
+#[cfg(test)]
+fn mean_position3(positions: &[[f32; 3]]) -> [f32; 3] {
+    let mut mean = [0.0_f32; 3];
+    for position in positions {
+        mean[0] += position[0];
+        mean[1] += position[1];
+        mean[2] += position[2];
+    }
+    let inv = 1.0 / positions.len().max(1) as f32;
+    [mean[0] * inv, mean[1] * inv, mean[2] * inv]
+}
+
+#[cfg(test)]
+fn polygon_normal3(positions: &[[f32; 3]]) -> [f32; 3] {
+    let mut normal = [0.0_f32; 3];
+    for i in 0..positions.len() {
+        let current = positions[i];
+        let next = positions[(i + 1) % positions.len()];
+        normal[0] += (current[1] - next[1]) * (current[2] + next[2]);
+        normal[1] += (current[2] - next[2]) * (current[0] + next[0]);
+        normal[2] += (current[0] - next[0]) * (current[1] + next[1]);
+    }
+    normal
+}
+
+#[cfg(test)]
+fn local_triangle_cross(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    [
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    ]
 }
 
 fn push_ranked_bridge_candidate(
@@ -3053,8 +3355,9 @@ mod tests {
         append_tsdf_zero_crossing_surface, bridge_boundary_edges_near_endpoints,
         bridge_boundary_pressure_score, bridge_quad_quality, bridge_tsdf_supported_component_gaps,
         camera_z_buffer_visibility, dense_texture_occlusion_weight, dense_tsdf_projection_hint,
-        dense_tsdf_surface_response, push_ranked_bridge_candidate,
-        repair_low_visibility_texture_regions, retain_adaptive_surface_components, sample_density,
+        dense_tsdf_surface_response, fill_bridge_endpoint_boundary_loops, mesh_boundary_edges,
+        push_ranked_bridge_candidate, repair_low_visibility_texture_regions,
+        retain_adaptive_surface_components, sample_density,
     };
     use crate::mesh::{Mesh, Vertex};
     use crate::pipeline::sfm::{BoundingBox, CameraPose, DensePoint, SfmResult};
@@ -3436,6 +3739,31 @@ mod tests {
 
         assert!(near_edges > 0);
         assert!(pressure > 0.0);
+    }
+
+    #[test]
+    fn bridge_endpoint_fill_closes_small_loop_near_accepted_endpoint() {
+        let mut mesh = single_triangle_mesh();
+        let before_boundary_edges = mesh_boundary_edges(&mesh).len();
+        let stats = ComponentBridgeStats {
+            accepted_endpoint_positions: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]],
+            ..ComponentBridgeStats::default()
+        };
+        let sfm = sfm_with_dense_points(vec![dense_point(0.01)]);
+
+        let filled = fill_bridge_endpoint_boundary_loops(
+            &mut mesh,
+            &stats,
+            &sfm,
+            None,
+            [0.03, 0.03, 0.03],
+            1.0,
+            1.0,
+        );
+
+        assert_eq!(filled.filled_loops, 1);
+        assert_eq!(filled.appended_triangles, 3);
+        assert!(mesh_boundary_edges(&mesh).len() < before_boundary_edges);
     }
 
     #[test]
