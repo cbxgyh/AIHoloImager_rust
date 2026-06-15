@@ -23,11 +23,22 @@ pub struct MeshGenerator {
     verbose: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MeshGenerationReport {
     pub used_field_surface: bool,
     pub runtime_vertices: usize,
     pub runtime_triangles: usize,
+    pub texture_width: u32,
+    pub texture_height: u32,
+    pub texture_projection_coverage_ratio: f32,
+    pub texture_mean_visibility: f32,
+    pub texture_low_visibility_ratio: f32,
+    pub texture_seam_color_delta: f32,
+    pub texture_chart_exposure_variance: f32,
+    pub texture_chart_coverage_ratio: f32,
+    pub texture_confidence_map_luma8: Vec<u8>,
+    pub texture_visibility_map_luma8: Vec<u8>,
+    pub texture_chart_stats: Vec<TextureChartStat>,
     pub boundary_filled_loops: usize,
     pub early_component_count_before: usize,
     pub early_component_count_after: usize,
@@ -55,6 +66,38 @@ pub struct MeshGenerationReport {
 pub struct GeneratedMesh {
     pub mesh: Mesh,
     pub report: MeshGenerationReport,
+}
+
+#[derive(Debug, Clone)]
+struct GeneratedTexture {
+    image: TextureImage,
+    coverage_ratio: f32,
+    mean_visibility: f32,
+    low_visibility_ratio: f32,
+    seam_color_delta: f32,
+    chart_exposure_variance: f32,
+    chart_coverage_ratio: f32,
+    confidence_map_luma8: Vec<u8>,
+    visibility_map_luma8: Vec<u8>,
+    chart_stats: Vec<TextureChartStat>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TextureChartStat {
+    pub chart_id: u8,
+    pub texel_count: usize,
+    pub coverage_ratio: f32,
+    pub mean_luma: f32,
+    pub mean_confidence: f32,
+    pub mean_visibility: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TextureDiagnostics {
+    seam_color_delta: f32,
+    chart_exposure_variance: f32,
+    chart_coverage_ratio: f32,
+    chart_stats: Vec<TextureChartStat>,
 }
 
 impl MeshGenerator {
@@ -124,8 +167,19 @@ impl MeshGenerator {
                     ISO_LEVEL
                 );
             }
-            field_mesh.mesh.albedo_texture =
-                Some(self.generate_albedo_texture(&field_mesh.mesh, sfm_result, texture_size));
+            let texture = self.generate_albedo_texture(&field_mesh.mesh, sfm_result, texture_size);
+            field_mesh.report.texture_width = texture.image.width;
+            field_mesh.report.texture_height = texture.image.height;
+            field_mesh.report.texture_projection_coverage_ratio = texture.coverage_ratio;
+            field_mesh.report.texture_mean_visibility = texture.mean_visibility;
+            field_mesh.report.texture_low_visibility_ratio = texture.low_visibility_ratio;
+            field_mesh.report.texture_seam_color_delta = texture.seam_color_delta;
+            field_mesh.report.texture_chart_exposure_variance = texture.chart_exposure_variance;
+            field_mesh.report.texture_chart_coverage_ratio = texture.chart_coverage_ratio;
+            field_mesh.report.texture_confidence_map_luma8 = texture.confidence_map_luma8.clone();
+            field_mesh.report.texture_visibility_map_luma8 = texture.visibility_map_luma8.clone();
+            field_mesh.report.texture_chart_stats = texture.chart_stats.clone();
+            field_mesh.mesh.albedo_texture = Some(texture.image);
             return field_mesh;
         }
 
@@ -154,7 +208,19 @@ impl MeshGenerator {
             }
         }
 
-        mesh.albedo_texture = Some(self.generate_albedo_texture(&mesh, sfm_result, texture_size));
+        let texture = self.generate_albedo_texture(&mesh, sfm_result, texture_size);
+        let texture_width = texture.image.width;
+        let texture_height = texture.image.height;
+        let texture_projection_coverage_ratio = texture.coverage_ratio;
+        let texture_mean_visibility = texture.mean_visibility;
+        let texture_low_visibility_ratio = texture.low_visibility_ratio;
+        let texture_seam_color_delta = texture.seam_color_delta;
+        let texture_chart_exposure_variance = texture.chart_exposure_variance;
+        let texture_chart_coverage_ratio = texture.chart_coverage_ratio;
+        let texture_confidence_map_luma8 = texture.confidence_map_luma8.clone();
+        let texture_visibility_map_luma8 = texture.visibility_map_luma8.clone();
+        let texture_chart_stats = texture.chart_stats.clone();
+        mesh.albedo_texture = Some(texture.image);
         if self.verbose {
             println!(
                 "Mesh fallback surface: vertices={}, triangles={}",
@@ -167,6 +233,17 @@ impl MeshGenerator {
                 used_field_surface: false,
                 runtime_vertices: mesh.vertices.len(),
                 runtime_triangles: mesh.indices.len() / 3,
+                texture_width,
+                texture_height,
+                texture_projection_coverage_ratio,
+                texture_mean_visibility,
+                texture_low_visibility_ratio,
+                texture_seam_color_delta,
+                texture_chart_exposure_variance,
+                texture_chart_coverage_ratio,
+                texture_confidence_map_luma8,
+                texture_visibility_map_luma8,
+                texture_chart_stats,
                 ..Default::default()
             },
             mesh,
@@ -333,6 +410,17 @@ impl MeshGenerator {
             used_field_surface: true,
             runtime_vertices: mesh.vertices.len(),
             runtime_triangles: mesh.indices.len() / 3,
+            texture_width: 0,
+            texture_height: 0,
+            texture_projection_coverage_ratio: 0.0,
+            texture_mean_visibility: 0.0,
+            texture_low_visibility_ratio: 0.0,
+            texture_seam_color_delta: 0.0,
+            texture_chart_exposure_variance: 0.0,
+            texture_chart_coverage_ratio: 0.0,
+            texture_confidence_map_luma8: Vec::new(),
+            texture_visibility_map_luma8: Vec::new(),
+            texture_chart_stats: Vec::new(),
             boundary_filled_loops: filled_loops,
             early_component_count_before: early_component_filter.before.component_count,
             early_component_count_after: early_component_filter.after.component_count,
@@ -363,7 +451,7 @@ impl MeshGenerator {
         mesh: &Mesh,
         sfm_result: &SfmResult,
         texture_size: u32,
-    ) -> TextureImage {
+    ) -> GeneratedTexture {
         let size = (texture_size / 16).clamp(64, 256);
         let width = size;
         let height = size;
@@ -391,6 +479,35 @@ impl MeshGenerator {
             &mut chart,
         );
         stabilize_texture_samples(&mut accum, &mut weight, &mut visibility, width, height, 2);
+
+        let total_texels = weight.len().max(1) as f32;
+        let mut covered_texels = 0usize;
+        let mut visibility_sum = 0.0_f32;
+        let mut low_visibility_texels = 0usize;
+        for (&texel_weight, &texel_visibility) in weight.iter().zip(visibility.iter()) {
+            if texel_weight > 0.0 {
+                covered_texels += 1;
+                let normalized_visibility = texel_visibility.clamp(0.0, 1.0);
+                visibility_sum += normalized_visibility;
+                if normalized_visibility < 0.35 {
+                    low_visibility_texels += 1;
+                }
+            }
+        }
+        let covered_texels_f = covered_texels.max(1) as f32;
+        let coverage_ratio = (covered_texels as f32 / total_texels).clamp(0.0, 1.0);
+        let mean_visibility = if covered_texels == 0 {
+            0.0
+        } else {
+            (visibility_sum / covered_texels_f).clamp(0.0, 1.0)
+        };
+        let low_visibility_ratio = if covered_texels == 0 {
+            1.0
+        } else {
+            (low_visibility_texels as f32 / covered_texels_f).clamp(0.0, 1.0)
+        };
+        let confidence_map_luma8 = texture_scalar_map_luma8(&weight);
+        let visibility_map_luma8 = texture_scalar_map_luma8(&visibility);
 
         let mut data = vec![0u8; (width * height * 4) as usize];
 
@@ -437,11 +554,23 @@ impl MeshGenerator {
             2,
         );
         feather_chart_seams(&mut data, &weight, &chart, width, height, 2);
+        let diagnostics = texture_diagnostics(&data, &weight, &visibility, &chart, width, height);
 
-        TextureImage {
-            width,
-            height,
-            data_rgba8: data,
+        GeneratedTexture {
+            image: TextureImage {
+                width,
+                height,
+                data_rgba8: data,
+            },
+            coverage_ratio,
+            mean_visibility,
+            low_visibility_ratio,
+            seam_color_delta: diagnostics.seam_color_delta,
+            chart_exposure_variance: diagnostics.chart_exposure_variance,
+            chart_coverage_ratio: diagnostics.chart_coverage_ratio,
+            confidence_map_luma8,
+            visibility_map_luma8,
+            chart_stats: diagnostics.chart_stats,
         }
     }
 }
@@ -2772,6 +2901,153 @@ fn feather_chart_seams(
     }
 }
 
+fn texture_diagnostics(
+    data: &[u8],
+    weight: &[f32],
+    visibility: &[f32],
+    chart: &[u8],
+    width: u32,
+    height: u32,
+) -> TextureDiagnostics {
+    let mut chart_luma_sum = [0.0_f32; 6];
+    let mut chart_weight_sum = [0.0_f32; 6];
+    let mut chart_confidence_sum = [0.0_f32; 6];
+    let mut chart_visibility_sum = [0.0_f32; 6];
+    let mut chart_texel_count = [0usize; 6];
+    let mut used_charts = [false; 6];
+
+    for idx in 0..weight.len() {
+        let chart_id = chart[idx];
+        if chart_id == u8::MAX || chart_id as usize >= used_charts.len() {
+            continue;
+        }
+        let data_idx = idx * 4;
+        let luma = texture_luma(data, data_idx);
+        let sample_weight = 0.25 + weight[idx].clamp(0.0, 1.0) * 0.75;
+        let chart_id = chart_id as usize;
+        used_charts[chart_id] = true;
+        chart_texel_count[chart_id] += 1;
+        chart_luma_sum[chart_id] += luma * sample_weight;
+        chart_weight_sum[chart_id] += sample_weight;
+        chart_confidence_sum[chart_id] += weight[idx].clamp(0.0, 1.0);
+        chart_visibility_sum[chart_id] += visibility
+            .get(idx)
+            .copied()
+            .unwrap_or_default()
+            .clamp(0.0, 1.0);
+    }
+
+    let chart_coverage_ratio =
+        used_charts.iter().filter(|&&used| used).count() as f32 / used_charts.len() as f32;
+    let mut global_luma = 0.0_f32;
+    let mut global_weight = 0.0_f32;
+    let mut chart_means = [0.0_f32; 6];
+    for chart_id in 0..used_charts.len() {
+        if chart_weight_sum[chart_id] <= 1e-6 {
+            continue;
+        }
+        chart_means[chart_id] = chart_luma_sum[chart_id] / chart_weight_sum[chart_id];
+        global_luma += chart_means[chart_id] * chart_weight_sum[chart_id];
+        global_weight += chart_weight_sum[chart_id];
+    }
+    let chart_exposure_variance = if global_weight <= 1e-6 {
+        0.0
+    } else {
+        let global_luma = global_luma / global_weight;
+        let mut variance = 0.0_f32;
+        for chart_id in 0..used_charts.len() {
+            if chart_weight_sum[chart_id] <= 1e-6 {
+                continue;
+            }
+            let delta = chart_means[chart_id] - global_luma;
+            variance += delta * delta * chart_weight_sum[chart_id];
+        }
+        (variance / global_weight).sqrt().clamp(0.0, 1.0)
+    };
+
+    let mut seam_delta_sum = 0.0_f32;
+    let mut seam_pair_count = 0usize;
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (y * width + x) as usize;
+            let chart_id = chart[idx];
+            if chart_id == u8::MAX {
+                continue;
+            }
+            for (ox, oy) in [(1_i32, 0_i32), (0, 1)] {
+                let nx = x as i32 + ox;
+                let ny = y as i32 + oy;
+                if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
+                    continue;
+                }
+                let nidx = (ny as u32 * width + nx as u32) as usize;
+                let neighbor_chart = chart[nidx];
+                if neighbor_chart == u8::MAX || neighbor_chart == chart_id {
+                    continue;
+                }
+                seam_delta_sum += texture_rgb_delta(data, idx * 4, nidx * 4);
+                seam_pair_count += 1;
+            }
+        }
+    }
+    let seam_color_delta = if seam_pair_count == 0 {
+        0.0
+    } else {
+        (seam_delta_sum / seam_pair_count as f32).clamp(0.0, 1.0)
+    };
+    let total_texels = weight.len().max(1) as f32;
+    let chart_stats = (0..used_charts.len())
+        .map(|chart_id| {
+            let texel_count = chart_texel_count[chart_id];
+            let texel_count_f = texel_count.max(1) as f32;
+            TextureChartStat {
+                chart_id: chart_id as u8,
+                texel_count,
+                coverage_ratio: (texel_count as f32 / total_texels).clamp(0.0, 1.0),
+                mean_luma: chart_means[chart_id].clamp(0.0, 1.0),
+                mean_confidence: if texel_count == 0 {
+                    0.0
+                } else {
+                    (chart_confidence_sum[chart_id] / texel_count_f).clamp(0.0, 1.0)
+                },
+                mean_visibility: if texel_count == 0 {
+                    0.0
+                } else {
+                    (chart_visibility_sum[chart_id] / texel_count_f).clamp(0.0, 1.0)
+                },
+            }
+        })
+        .collect();
+
+    TextureDiagnostics {
+        seam_color_delta,
+        chart_exposure_variance,
+        chart_coverage_ratio: chart_coverage_ratio.clamp(0.0, 1.0),
+        chart_stats,
+    }
+}
+
+fn texture_scalar_map_luma8(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect()
+}
+
+fn texture_luma(data: &[u8], data_idx: usize) -> f32 {
+    let r = data[data_idx] as f32 / 255.0;
+    let g = data[data_idx + 1] as f32 / 255.0;
+    let b = data[data_idx + 2] as f32 / 255.0;
+    r * 0.2126 + g * 0.7152 + b * 0.0722
+}
+
+fn texture_rgb_delta(data: &[u8], a_idx: usize, b_idx: usize) -> f32 {
+    let dr = (data[a_idx] as f32 - data[b_idx] as f32).abs() / 255.0;
+    let dg = (data[a_idx + 1] as f32 - data[b_idx + 1] as f32).abs() / 255.0;
+    let db = (data[a_idx + 2] as f32 - data[b_idx + 2] as f32).abs() / 255.0;
+    (dr + dg + db) / 3.0
+}
+
 fn chart_seam_strength(chart: &[u8], x: u32, y: u32, width: u32, height: u32) -> f32 {
     let idx = (y * width + x) as usize;
     let current_chart = chart[idx];
@@ -3357,7 +3633,7 @@ mod tests {
         camera_z_buffer_visibility, dense_texture_occlusion_weight, dense_tsdf_projection_hint,
         dense_tsdf_surface_response, fill_bridge_endpoint_boundary_loops, mesh_boundary_edges,
         push_ranked_bridge_candidate, repair_low_visibility_texture_regions,
-        retain_adaptive_surface_components, sample_density,
+        retain_adaptive_surface_components, sample_density, texture_diagnostics,
     };
     use crate::mesh::{Mesh, Vertex};
     use crate::pipeline::sfm::{BoundingBox, CameraPose, DensePoint, SfmResult};
@@ -3991,5 +4267,43 @@ mod tests {
 
         assert_eq!(data[center * 4], 10);
         assert_eq!(data[center * 4 + 1], 120);
+    }
+
+    #[test]
+    fn texture_diagnostics_report_seams_and_chart_exposure() {
+        let width = 4;
+        let height = 2;
+        let mut data = vec![0_u8; (width * height * 4) as usize];
+        let weight = vec![1.0_f32; (width * height) as usize];
+        let visibility = vec![0.8_f32; (width * height) as usize];
+        let mut chart = vec![0_u8; (width * height) as usize];
+
+        for y in 0..height {
+            for x in 0..width {
+                let idx = (y * width + x) as usize;
+                let data_idx = idx * 4;
+                if x < 2 {
+                    data[data_idx] = 230;
+                    data[data_idx + 1] = 220;
+                    data[data_idx + 2] = 210;
+                    chart[idx] = 0;
+                } else {
+                    data[data_idx] = 40;
+                    data[data_idx + 1] = 50;
+                    data[data_idx + 2] = 60;
+                    chart[idx] = 1;
+                }
+                data[data_idx + 3] = 255;
+            }
+        }
+
+        let diagnostics = texture_diagnostics(&data, &weight, &visibility, &chart, width, height);
+
+        assert!(diagnostics.seam_color_delta > 0.55);
+        assert!(diagnostics.chart_exposure_variance > 0.25);
+        assert!((diagnostics.chart_coverage_ratio - (2.0 / 6.0)).abs() < 1e-6);
+        assert_eq!(diagnostics.chart_stats.len(), 6);
+        assert_eq!(diagnostics.chart_stats[0].texel_count, 4);
+        assert!(diagnostics.chart_stats[0].mean_visibility > 0.75);
     }
 }

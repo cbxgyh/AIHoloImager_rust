@@ -2,7 +2,7 @@ use crate::error::Result;
 use crate::mesh::Mesh;
 use crate::pipeline::mesh_generator::{MeshGenerationReport, MeshGenerator};
 use crate::pipeline::post_process::PostProcessor;
-use crate::pipeline::sfm::{SfmResult, StructureFromMotion};
+use crate::pipeline::sfm::{CameraOverride, SfmResult, StructureFromMotion};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,7 @@ pub struct AIHoloImager {
     api: Api,
     tmp_dir: PathBuf,
     gpu_debug: bool,
+    camera_override: Option<CameraOverride>,
 }
 
 impl AIHoloImager {
@@ -33,7 +34,13 @@ impl AIHoloImager {
             api,
             tmp_dir,
             gpu_debug,
+            camera_override: None,
         }
+    }
+
+    pub fn with_camera_override(mut self, camera_override: Option<CameraOverride>) -> Self {
+        self.camera_override = camera_override;
+        self
     }
 
     pub fn generate(
@@ -51,9 +58,17 @@ impl AIHoloImager {
             );
         }
 
-        let sfm = StructureFromMotion::new(self.tmp_dir.clone(), self.gpu_debug);
+        let sfm = StructureFromMotion::new(self.tmp_dir.clone(), self.gpu_debug)
+            .with_camera_override(self.camera_override);
         let sfm_result = sfm.process(input_path, !no_delight)?;
+        self.generate_from_sfm_result(sfm_result, texture_size)
+    }
 
+    pub fn generate_from_sfm_result(
+        &self,
+        sfm_result: SfmResult,
+        texture_size: u32,
+    ) -> Result<(Mesh, SfmResult, MeshGenerationReport)> {
         let mesh_generator = MeshGenerator::new(self.device, self.api, self.gpu_debug);
         let generated_mesh = mesh_generator.generate(&sfm_result, texture_size);
 

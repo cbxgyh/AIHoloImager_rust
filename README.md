@@ -130,6 +130,7 @@ The current bottleneck is no longer just missing per-view depth coverage. The la
 ```powershell
 cargo run -- --input-path C:\path\to\images
 cargo run -- --dataset-root C:\path\to\dataset_root
+cargo run -- --input-path C:\Users\cbxaf\Pictures\test_object --equiv-focal-length-mm 26 --focal-length-mm 4.941 --gpu-debug
 ```
 
 Optional flags:
@@ -141,6 +142,8 @@ Optional flags:
 --api               auto | d3d12 | vulkan
 --no-delight        disable delight metadata in the pipeline
 --gpu-debug         print verbose stage logs
+--equiv-focal-length-mm <mm>   35mm-equivalent focal length override for pinhole intrinsics
+--focal-length-mm <mm>         physical focal length metadata fallback
 ```
 
 Default output path:

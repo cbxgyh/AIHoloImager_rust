@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::pipeline::{Api, DeviceType};
+use crate::pipeline::{Api, CameraIntrinsicsSource, CameraOverride, DeviceType};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -12,6 +12,7 @@ pub struct CliOptions {
     pub api: Api,
     pub no_delight: bool,
     pub gpu_debug: bool,
+    pub camera_override: Option<CameraOverride>,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -26,6 +27,7 @@ impl Default for CliOptions {
             api: Api::Auto,
             no_delight: false,
             gpu_debug: false,
+            camera_override: None,
             show_help: false,
             show_version: false,
         }
@@ -67,6 +69,30 @@ where
                 let value = next_string(&mut iter, &arg)?;
                 options.api = parse_api(&value)?;
             }
+            "--focal-length-mm" => {
+                let value = next_string(&mut iter, &arg)?;
+                let camera = camera_override_mut(&mut options);
+                camera.focal_length_mm = Some(parse_positive_f32(&value, "--focal-length-mm")?);
+                camera.focal_length_source = Some(CameraIntrinsicsSource::PhysicalFocalOverride);
+            }
+            "--equiv-focal-length-mm" => {
+                let value = next_string(&mut iter, &arg)?;
+                let camera = camera_override_mut(&mut options);
+                camera.equivalent_focal_length_mm =
+                    Some(parse_positive_f32(&value, "--equiv-focal-length-mm")?);
+                camera.equivalent_focal_length_source =
+                    Some(CameraIntrinsicsSource::EquivalentFocalOverride);
+            }
+            "--radial-k1" => {
+                let value = next_string(&mut iter, &arg)?;
+                camera_override_mut(&mut options).radial_k1 =
+                    Some(parse_finite_f32(&value, "--radial-k1")?);
+            }
+            "--radial-k2" => {
+                let value = next_string(&mut iter, &arg)?;
+                camera_override_mut(&mut options).radial_k2 =
+                    Some(parse_finite_f32(&value, "--radial-k2")?);
+            }
             _ => {
                 return Err(Error::Argument(format!(
                     "Unsupported argument {arg}. Use --help for usage."
@@ -99,8 +125,19 @@ pub fn help_text() -> &'static str {
         "      --no-delight        Disable delight stage metadata.\n",
         "      --gpu-debug         Enable verbose pipeline logging.\n",
         "      --api               Select api metadata (auto, d3d12, or vulkan).\n",
+        "      --focal-length-mm   Physical focal length metadata override.\n",
+        "      --equiv-focal-length-mm\n",
+        "                          35mm-equivalent focal length for pinhole intrinsics.\n",
+        "      --radial-k1         Radial distortion k1 placeholder for normalized coordinates.\n",
+        "      --radial-k2         Radial distortion k2 placeholder for normalized coordinates.\n",
         "  -v, --version           Version.\n"
     )
+}
+
+fn camera_override_mut(options: &mut CliOptions) -> &mut CameraOverride {
+    options
+        .camera_override
+        .get_or_insert_with(CameraOverride::default)
 }
 
 fn next_path<I>(iter: &mut I, flag: &str) -> Result<PathBuf>
@@ -143,10 +180,34 @@ fn parse_api(value: &str) -> Result<Api> {
     }
 }
 
+fn parse_positive_f32(value: &str, flag: &str) -> Result<f32> {
+    let parsed = parse_finite_f32(value, flag)?;
+    if parsed.is_finite() && parsed > 0.0 {
+        Ok(parsed)
+    } else {
+        Err(Error::Argument(format!(
+            "Value for {flag} must be a positive finite number"
+        )))
+    }
+}
+
+fn parse_finite_f32(value: &str, flag: &str) -> Result<f32> {
+    let parsed = value
+        .parse::<f32>()
+        .map_err(|_| Error::Argument(format!("Value for {flag} must be a number")))?;
+    if parsed.is_finite() {
+        Ok(parsed)
+    } else {
+        Err(Error::Argument(format!(
+            "Value for {flag} must be a finite number"
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_args;
-    use crate::pipeline::{Api, DeviceType};
+    use crate::pipeline::{Api, CameraIntrinsicsSource, DeviceType};
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -163,6 +224,14 @@ mod tests {
             OsString::from("--api"),
             OsString::from("vulkan"),
             OsString::from("--no-delight"),
+            OsString::from("--focal-length-mm"),
+            OsString::from("4.941"),
+            OsString::from("--equiv-focal-length-mm"),
+            OsString::from("26"),
+            OsString::from("--radial-k1"),
+            OsString::from("-0.12"),
+            OsString::from("--radial-k2"),
+            OsString::from("0.03"),
         ];
 
         let options = parse_args(args).expect("cli parsing should succeed");
@@ -177,5 +246,18 @@ mod tests {
         assert_eq!(options.device, DeviceType::Cpu);
         assert_eq!(options.api, Api::Vulkan);
         assert!(options.no_delight);
+        let camera = options.camera_override.expect("camera override");
+        assert_eq!(camera.focal_length_mm, Some(4.941));
+        assert_eq!(camera.equivalent_focal_length_mm, Some(26.0));
+        assert_eq!(
+            camera.focal_length_source,
+            Some(CameraIntrinsicsSource::PhysicalFocalOverride)
+        );
+        assert_eq!(
+            camera.equivalent_focal_length_source,
+            Some(CameraIntrinsicsSource::EquivalentFocalOverride)
+        );
+        assert_eq!(camera.radial_k1, Some(-0.12));
+        assert_eq!(camera.radial_k2, Some(0.03));
     }
 }
